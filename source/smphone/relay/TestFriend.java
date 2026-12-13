@@ -99,7 +99,7 @@ public final class TestFriend extends WebSocketClient {
 				for (JsonElement e : requests) {
 					String uuid = e.getAsJsonObject().get("uuid").getAsString();
 					say("friend_accept", "uuid", uuid);
-					text(uuid, "Hey! Text me \"call me\" and I'll ring you");
+					text(uuid, "Hey! Text me \"call me\" for FaceTime, or \"voice call me\"");
 				}
 			}
 			case "msg" -> {
@@ -110,7 +110,7 @@ public final class TestFriend extends WebSocketClient {
 					JsonObject call = new JsonObject();
 					call.addProperty("t", "call");
 					call.addProperty("to", from);
-					call.addProperty("video", true);
+					call.addProperty("video", !in.get("body").getAsString().toLowerCase().contains("voice"));
 					timer.schedule(() -> send(GSON.toJson(call)), 1, TimeUnit.SECONDS);
 				} else {
 					text(from, "You said: " + in.get("body").getAsString().substring(0, Math.min(200, in.get("body").getAsString().length())));
@@ -121,6 +121,7 @@ public final class TestFriend extends WebSocketClient {
 				video = in.get("video").getAsBoolean();
 				inCall = true;
 			}
+			case "call_video" -> video = true;
 			case "call_ended" -> inCall = false;
 			default -> {
 			}

@@ -30,6 +30,10 @@ final class Store {
 		/** Who this person's phone says they are friends with (see Relay#restore). */
 		Set<String> claims = new LinkedHashSet<>();
 		List<JsonObject> queue = new ArrayList<>();
+		/** This person's friend code, like K7QF-2XMD, worked out from a secret their phone keeps (see Relay#setUpCode). */
+		String code;
+		/** True when this person only takes friend requests by code, not by username. */
+		boolean codeOnly;
 	}
 
 	private static final Gson GSON = new Gson();
@@ -37,6 +41,7 @@ final class Store {
 	private final Path file;
 	private final Map<String, User> users = new LinkedHashMap<>();
 	private final Map<String, String> uuidByName = new HashMap<>();
+	private final Map<String, String> uuidByCode = new HashMap<>();
 	private boolean dirty;
 
 	Store(Path file) {
@@ -51,6 +56,9 @@ final class Store {
 
 					users.put(user.uuid, user);
 					uuidByName.put(key(user.name), user.uuid);
+					if (user.code != null) {
+						uuidByCode.put(user.code, user.uuid);
+					}
 				}
 			} catch (IOException e) {
 				throw new UncheckedIOException(e);
@@ -82,6 +90,22 @@ final class Store {
 	User byName(String name) {
 		String uuid = uuidByName.get(key(name));
 		return uuid == null ? null : users.get(uuid);
+	}
+
+	User byCode(String code) {
+		String uuid = uuidByCode.get(code);
+		return uuid == null ? null : users.get(uuid);
+	}
+
+	void setCode(User user, String code, boolean codeOnly) {
+		if (user.code != null) {
+			uuidByCode.remove(user.code, user.uuid);
+		}
+
+		user.code = code;
+		user.codeOnly = codeOnly;
+		uuidByCode.put(code, user.uuid);
+		dirty = true;
 	}
 
 	boolean enqueue(String uuid, JsonObject message, boolean photo) {

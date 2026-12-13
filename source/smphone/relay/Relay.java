@@ -15,11 +15,13 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
@@ -92,7 +94,7 @@ public final class Relay extends WebSocketServer {
 		final String id = UUID.randomUUID().toString();
 		final Session caller;
 		final Session callee;
-		final boolean video;
+		boolean video;
 		boolean connected;
 		ScheduledFuture<?> timeout;
 
@@ -265,11 +267,13 @@ public final class Relay extends WebSocketServer {
 				switch (type) {
 					case "restore" -> restore(session, in.getAsJsonArray("friends"));
 					case "friend_add" -> addFriend(session, string(in, "name"));
+					case "code_setup" -> setUpCode(session, string(in, "salt"), in.has("codeOnly") && in.get("codeOnly").getAsBoolean());
 					case "friend_accept" -> acceptFriend(session, string(in, "uuid"));
 					case "friend_remove" -> removeFriend(session, string(in, "uuid"));
 					case "msg" -> message(session, in);
 					case "call" -> startCall(session, string(in, "to"), in.has("video") && in.get("video").getAsBoolean());
 					case "call_accept" -> acceptCall(session);
+					case "call_video" -> turnOnVideo(session);
 					case "call_end" -> {
 						if (session.call != null) {
 							endCall(session.call, session.call.connected ? "ended" : session == session.call.callee ? "declined" : "cancelled");
@@ -422,11 +426,60 @@ public final class Relay extends WebSocketServer {
 		sendContacts(me.uuid, true);
 	}
 
-	private void addFriend(Session session, String name) {
-		Store.User target = store.byName(name);
+	/** Letters and digits that can't be mixed up with each other (no 0/O or 1/I). */
+	private static final String CODE_LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+	/**
+	 * Friend codes. A code comes from the player's id and a secret their phone keeps, so it stays the same even if a
+	 * free host wipes the relay's files, and the phone can make a new one if it leaks.
+	 */
+	private void setUpCode(Session session, String salt, boolean codeOnly) {
+		if (salt.length() < 16 || salt.length() > 64) {
+			return;
+		}
+
+		String code = makeCode(session.uuid, salt);
+		store.setCode(store.get(session.uuid), code, codeOnly);
+		JsonObject mine = packet("my_code");
+		mine.addProperty("code", code);
+		send(session, mine);
+	}
+
+	static String makeCode(String uuid, String salt) {
+		try {
+			byte[] hash = MessageDigest.getInstance("SHA-256").digest((uuid + ":" + salt).getBytes(StandardCharsets.UTF_8));
+			StringBuilder code = new StringBuilder();
+			for (int i = 0; i < 8; i++) {
+				code.append(i == 4 ? "-" : "").append(CODE_LETTERS.charAt(hash[i] & 31));
+			}
+
+			return code.toString();
+		} catch (NoSuchAlgorithmException e) {
+			throw new IllegalStateException(e);
+		}
+	}
+
+	/** Turns what someone typed into a code like K7QF-2XMD, or null if it can't be one. */
+	static String asCode(String typed) {
+		String letters = typed.toUpperCase(Locale.ROOT).replaceAll("[\\s-]", "");
+		if (letters.length() != 8 || !letters.chars().allMatch(c -> CODE_LETTERS.indexOf(c) >= 0)) {
+			return null;
+		}
+
+		return letters.substring(0, 4) + "-" + letters.substring(4);
+	}
+
+	/** Adds a friend by username, or by friend code. */
+	private void addFriend(Session session, String typed) {
+		String name = typed.strip();
+		String code = asCode(name);
+		boolean looksLikeCode = code != null && (name.contains("-") || store.byName(name) == null);
+		Store.User target = looksLikeCode ? store.byCode(code) : store.byName(name);
 		Store.User me = store.get(session.uuid);
 		if (target == null) {
-			error(session, name + " isn't on SMPhone yet. They need to open the game with it once");
+			error(session, looksLikeCode ? "No one has that code. Check it and try again" : name + " isn't on SMPhone yet. They need to open the game with it once");
+		} else if (!looksLikeCode && target.codeOnly && target != me && !me.requests.contains(target.uuid)) {
+			error(session, target.name + " only adds friends by code. Ask them for theirs");
 		} else if (target == me) {
 			error(session, "That's you!");
 		} else if (me.friends.contains(target.uuid)) {
@@ -609,6 +662,20 @@ public final class Relay extends WebSocketServer {
 		started.addProperty("video", call.video);
 		send(call.caller, started);
 		send(call.callee, started);
+	}
+
+	/** Either person can turn a voice call into a video call, without hanging up. */
+	private void turnOnVideo(Session session) {
+		Call call = session.call;
+		if (call == null || !call.connected || call.video) {
+			return;
+		}
+
+		call.video = true;
+		JsonObject on = packet("call_video");
+		on.addProperty("by", session.uuid);
+		send(call.caller, on);
+		send(call.callee, on);
 	}
 
 	private void endCall(Call call, String reason) {
