@@ -55,7 +55,8 @@ public final class Relay extends WebSocketServer {
 	private final boolean dev;
 	/** Lets the built-in TestFriend in without a Minecraft account. Made fresh each start and never leaves the relay. */
 	final String botSecret = UUID.randomUUID().toString();
-	private volatile String botUuid;
+	/** The built-in pretend friends (see TestFriend). */
+	private final java.util.Set<String> botUuids = java.util.concurrent.ConcurrentHashMap.newKeySet();
 	private boolean testFriend;
 	private final Store store;
 	private final Map<String, Session> online = new HashMap<>();
@@ -75,6 +76,15 @@ public final class Relay extends WebSocketServer {
 		boolean authStarted;
 		String uuid;
 		Call call;
+		/** Whether this person has their phone out, and how they took it out ("flip", "spin", "toss" or ""). */
+		boolean phoneOut;
+		String trick = "";
+		/** The group call this person is in, their seat in it, and whether their camera is on. */
+		Room room;
+		int seat = -1;
+		boolean camera = true;
+		/** The players near this person in their game, whose phones they want to see. */
+		java.util.Set<String> watching = new java.util.HashSet<>();
 		double controlBudget = 40;
 		double mediaBudget = 600_000;
 		long lastRefill = System.nanoTime();
@@ -194,8 +204,15 @@ public final class Relay extends WebSocketServer {
 				endCall(session.call, "disconnected");
 			}
 
+			leaveRoom(session);
+
 			if (session.uuid != null && online.get(session.uuid) == session) {
 				online.remove(session.uuid);
+				if (session.phoneOut) {
+					session.phoneOut = false;
+					tellWatchers(session);
+				}
+
 				tellFriendsAboutPresence(session.uuid);
 			}
 		}
@@ -219,6 +236,11 @@ public final class Relay extends WebSocketServer {
 		}
 
 		synchronized (this) {
+			if (session.uuid != null && session.room != null) {
+				sendToRoom(session, data, size);
+				return;
+			}
+
 			Call call = session.call;
 			if (session.uuid == null || call == null || !call.connected) {
 				return;
@@ -276,6 +298,30 @@ public final class Relay extends WebSocketServer {
 					case "call" -> startCall(session, string(in, "to"), in.has("video") && in.get("video").getAsBoolean());
 					case "call_accept" -> acceptCall(session);
 					case "call_video" -> turnOnVideo(session);
+					case "call_cam" -> cameraChanged(session, in.has("on") && in.get("on").getAsBoolean());
+					case "privacy" -> setPrivacy(session, in);
+					case "pose" -> setPose(session, in);
+					case "watch" -> watch(session, in.getAsJsonArray("uuids"));
+					case "group_new" -> newGroup(session, string(in, "name"), in.getAsJsonArray("members"));
+					case "group_add" -> addToGroup(session, groupId(in), string(in, "uuid"));
+					case "group_leave" -> leaveGroup(session, groupId(in));
+					case "group_rename" -> renameGroup(session, groupId(in), string(in, "name"));
+					case "groups_restore" -> restoreGroups(session, in.getAsJsonArray("groups"));
+					case "gcall" -> startGroupCall(session, groupId(in), in.has("video") && in.get("video").getAsBoolean());
+					case "gcall_join" -> joinGroupCall(session, groupId(in));
+					case "gcall_leave" -> leaveRoom(session);
+					case "gcall_video" -> {
+						if (session.room != null && !session.room.video) {
+							session.room.video = true;
+							sendRoom(session.room);
+						}
+					}
+					case "gcall_cam" -> {
+						if (session.room != null) {
+							session.camera = in.has("on") && in.get("on").getAsBoolean();
+							sendRoom(session.room);
+						}
+					}
 					case "call_end" -> {
 						if (session.call != null) {
 							endCall(session.call, session.call.connected ? "ended" : session == session.call.callee ? "declined" : "cancelled");
@@ -311,8 +357,9 @@ public final class Relay extends WebSocketServer {
 		session.authStarted = true;
 		session.claimedName = name;
 		if (in.has("bot") && botSecret.equals(string(in, "bot")) && session.socket.getRemoteSocketAddress().getAddress().isLoopbackAddress()) {
-			botUuid = UUID.nameUUIDFromBytes(("SMPhoneBot:" + name).getBytes(StandardCharsets.UTF_8)).toString();
-			finishAuth(session, botUuid, name);
+			String bot = UUID.nameUUIDFromBytes(("SMPhoneBot:" + name).getBytes(StandardCharsets.UTF_8)).toString();
+			botUuids.add(bot);
+			finishAuth(session, bot, name);
 			return;
 		}
 
@@ -375,6 +422,8 @@ public final class Relay extends WebSocketServer {
 				endCall(old.call, "disconnected");
 			}
 
+			leaveRoom(old);
+
 			kick(old.socket, 4002, "Signed in from another game");
 		}
 
@@ -415,7 +464,7 @@ public final class Relay extends WebSocketServer {
 
 		for (String uuid : me.claims) {
 			Store.User other = store.get(uuid);
-			if (other != null && !me.friends.contains(uuid) && (other.claims.contains(me.uuid) || other.friends.contains(me.uuid) || uuid.equals(botUuid))) {
+			if (other != null && !me.friends.contains(uuid) && (other.claims.contains(me.uuid) || other.friends.contains(me.uuid) || botUuids.contains(uuid))) {
 				me.friends.add(uuid);
 				other.friends.add(me.uuid);
 				me.requests.remove(uuid);
@@ -585,9 +634,31 @@ public final class Relay extends WebSocketServer {
 		String kind = string(in, "kind");
 		String body = string(in, "body");
 		Store.User me = store.get(session.uuid);
+		if (to.startsWith("g:")) {
+			boolean clip = kind.equals("clip");
+			boolean photo = kind.equals("photo") || clip;
+			int max = clip ? MAX_CLIP : photo ? MAX_PHOTO : MAX_TEXT;
+			if (!photo && !kind.equals("text") && !kind.equals("game") || id.length() > 64 || body.isEmpty() || body.length() > max) {
+				error(session, "That message is too big to send");
+				return;
+			}
+
+			groupMessage(session, to, id, kind, body, photo);
+			return;
+		}
+
 		if (!me.friends.contains(to)) {
 			JsonObject fail = packet("msg_fail");
 			fail.addProperty("id", id);
+			send(session, fail);
+			return;
+		}
+
+		Store.User them = store.get(to);
+		if (kind.equals("photo") && them != null && "nobody".equals(them.photosFrom)) {
+			JsonObject fail = packet("msg_fail");
+			fail.addProperty("id", id);
+			fail.addProperty("reason", "photos_off");
 			send(session, fail);
 			return;
 		}
@@ -621,16 +692,82 @@ public final class Relay extends WebSocketServer {
 		send(session, ack);
 	}
 
+	// ---- privacy ----
+
+	/** Who may send you photos: your friends, or nobody. */
+	private void setPrivacy(Session session, JsonObject in) {
+		Store.User me = store.get(session.uuid);
+		me.photosFrom = in.has("photos") && "nobody".equals(in.get("photos").getAsString()) ? "nobody" : "friends";
+		store.changed();
+	}
+
+	// ---- phones in hand ----
+
+	/** Your phone came out or went away. Players near you who also have the mod then see it in your hand. */
+	private void setPose(Session session, JsonObject in) {
+		boolean out = in.has("out") && in.get("out").getAsBoolean();
+		String trick = in.has("trick") ? in.get("trick").getAsString() : "";
+		if (trick.length() > 12) {
+			trick = "";
+		}
+
+		if (out == session.phoneOut && trick.equals(session.trick)) {
+			return;
+		}
+
+		session.phoneOut = out;
+		session.trick = trick;
+		tellWatchers(session);
+	}
+
+	private void tellWatchers(Session session) {
+		JsonObject pose = posePacket(session);
+		for (Session other : online.values()) {
+			if (other != session && other.watching.contains(session.uuid)) {
+				send(other, pose);
+			}
+		}
+	}
+
+	private static JsonObject posePacket(Session session) {
+		JsonObject pose = packet("pose");
+		pose.addProperty("uuid", session.uuid);
+		pose.addProperty("out", session.phoneOut);
+		pose.addProperty("trick", session.trick);
+		return pose;
+	}
+
+	/** The players near you right now (up to 64). You hear whenever one of them takes their phone out or puts it away. */
+	private void watch(Session session, JsonArray uuids) {
+		java.util.Set<String> next = new java.util.HashSet<>();
+		for (int i = 0; i < uuids.size() && next.size() < 64; i++) {
+			String uuid = uuids.get(i).getAsString();
+			if (uuid.length() <= 40 && !uuid.equals(session.uuid)) {
+				next.add(uuid);
+			}
+		}
+
+		java.util.Set<String> added = new java.util.HashSet<>(next);
+		added.removeAll(session.watching);
+		session.watching = next;
+		for (String uuid : added) {
+			Session other = online.get(uuid);
+			if (other != null && other.phoneOut) {
+				send(session, posePacket(other));
+			}
+		}
+	}
+
 	// ---- calls ----
 
 	private void startCall(Session session, String to, boolean video) {
 		Session target = online.get(to);
 		Store.User me = store.get(session.uuid);
-		if (!me.friends.contains(to) || session.call != null) {
+		if (!me.friends.contains(to) || session.call != null || session.room != null) {
 			return;
 		}
 
-		if (target == null || target.call != null) {
+		if (target == null || target.call != null || target.room != null) {
 			JsonObject ended = packet("call_ended");
 			ended.addProperty("reason", target == null ? "offline" : "busy");
 			send(session, ended);
@@ -682,6 +819,18 @@ public final class Relay extends WebSocketServer {
 		send(call.callee, on);
 	}
 
+	/** Tells the other person in a video call that your camera went off or came back on. */
+	private void cameraChanged(Session session, boolean on) {
+		Call call = session.call;
+		if (call == null || !call.connected) {
+			return;
+		}
+
+		JsonObject camera = packet("call_cam");
+		camera.addProperty("on", on);
+		send(call.other(session), camera);
+	}
+
 	private void endCall(Call call, String reason) {
 		if (call.caller.call != call) {
 			return;
@@ -699,12 +848,464 @@ public final class Relay extends WebSocketServer {
 		send(call.callee, ended);
 	}
 
+	// ---- groups ----
+
+	static final int MAX_GROUP = 12;
+	static final int MAX_GROUPS_EACH = 30;
+	static final int MAX_ROOM = 6;
+
+	/** A group call: up to six people from one group, each in a numbered seat so phones know whose voice is whose. */
+	private static final class Room {
+		final String group;
+		boolean video;
+		final Session[] seats = new Session[MAX_ROOM];
+		/** Who was rung and hasn't joined yet. */
+		final java.util.Set<String> rung = new java.util.HashSet<>();
+		ScheduledFuture<?> ringing;
+
+		Room(String group, boolean video) {
+			this.group = group;
+			this.video = video;
+		}
+
+		boolean empty() {
+			for (Session seat : seats) {
+				if (seat != null) {
+					return false;
+				}
+			}
+
+			return true;
+		}
+	}
+
+	private final Map<String, Room> rooms = new HashMap<>();
+
+	private static String groupName(String typed) {
+		String name = typed.strip().replaceAll("\\s+", " ");
+		return name.isEmpty() ? "Group" : name.length() > 24 ? name.substring(0, 24) : name;
+	}
+
+	/** Everyone a member's messages reach: the members, and people still to come back after a wipe who are their friends. */
+	private java.util.Set<String> recipients(Store.Group group, String from) {
+		java.util.Set<String> to = new java.util.LinkedHashSet<>(group.members);
+		Store.User sender = store.get(from);
+		for (String uuid : group.pending) {
+			if (sender != null && sender.friends.contains(uuid)) {
+				to.add(uuid);
+			}
+		}
+
+		to.remove(from);
+		return to;
+	}
+
+	private void newGroup(Session session, String name, JsonArray members) {
+		Store.User me = store.get(session.uuid);
+		if (store.groupsOf(session.uuid).size() >= MAX_GROUPS_EACH) {
+			error(session, "You're in too many groups. Leave one first");
+			return;
+		}
+
+		Store.Group group = store.newGroup(UUID.randomUUID().toString().replace("-", "").substring(0, 16), groupName(name), session.uuid);
+		group.members.add(session.uuid);
+		for (int i = 0; i < members.size() && group.members.size() < MAX_GROUP; i++) {
+			String uuid = members.get(i).getAsString();
+			if (me.friends.contains(uuid)) {
+				group.members.add(uuid);
+			}
+		}
+
+		if (group.members.size() < 2) {
+			store.removeGroup(group.id);
+			error(session, "Pick at least one friend for the group");
+			return;
+		}
+
+		groupEvent(session, group, me.name + " made the group");
+		tellGroup(group);
+	}
+
+	/** Any member can add one of their own friends. */
+	private void addToGroup(Session session, String id, String uuid) {
+		Store.Group group = store.group(id);
+		Store.User me = store.get(session.uuid);
+		Store.User them = store.get(uuid);
+		if (group == null || !group.members.contains(session.uuid) || them == null || !me.friends.contains(uuid) || group.members.contains(uuid)) {
+			return;
+		}
+
+		if (group.members.size() >= MAX_GROUP) {
+			error(session, "Groups can have up to " + MAX_GROUP + " people");
+			return;
+		}
+
+		group.pending.remove(uuid);
+		group.members.add(uuid);
+		store.changed();
+		groupEvent(session, group, me.name + " added " + them.name);
+		tellGroup(group);
+	}
+
+	private void leaveGroup(Session session, String id) {
+		Store.Group group = store.group(id);
+		if (group == null || !group.members.remove(session.uuid) && !group.pending.remove(session.uuid)) {
+			sendGroups(session.uuid);
+			return;
+		}
+
+		group.pending.remove(session.uuid);
+		if (session.room != null && session.room.group.equals(id)) {
+			leaveRoom(session);
+		}
+
+		if (group.members.isEmpty()) {
+			store.removeGroup(id);
+		} else {
+			if (session.uuid.equals(group.owner)) {
+				group.owner = group.members.iterator().next();
+			}
+
+			store.changed();
+			groupEvent(session, group, store.get(session.uuid).name + " left");
+			tellGroup(group);
+		}
+
+		sendGroups(session.uuid);
+	}
+
+	private void renameGroup(Session session, String id, String name) {
+		Store.Group group = store.group(id);
+		if (group == null || !group.members.contains(session.uuid)) {
+			return;
+		}
+
+		group.name = groupName(name);
+		store.changed();
+		groupEvent(session, group, store.get(session.uuid).name + " named the group " + group.name);
+		tellGroup(group);
+	}
+
+	/**
+	 * Free hosts can wipe the relay's files, so every phone keeps its groups and sends them after logging in. A group the
+	 * relay has forgotten comes back with just that person in it; the others it lists join again when their own phones
+	 * say so. Nobody can put themselves into a group the relay still knows.
+	 */
+	private void restoreGroups(Session session, JsonArray list) {
+		java.util.Set<Store.Group> changed = new java.util.LinkedHashSet<>();
+		for (int i = 0; i < Math.min(list.size(), MAX_GROUPS_EACH); i++) {
+			JsonObject claim = list.get(i).getAsJsonObject();
+			String id = string(claim, "id");
+			if (id.isEmpty() || id.length() > 40) {
+				continue;
+			}
+
+			Store.Group group = store.group(id);
+			if (group == null) {
+				group = store.newGroup(id, groupName(string(claim, "name")), session.uuid);
+				group.members.add(session.uuid);
+				JsonArray members = claim.getAsJsonArray("members");
+				for (int j = 0; j < Math.min(members.size(), MAX_GROUP); j++) {
+					String uuid = members.get(j).getAsString();
+					if (!uuid.equals(session.uuid) && uuid.length() <= 40) {
+						group.pending.add(uuid);
+					}
+				}
+
+				changed.add(group);
+			} else if (group.pending.remove(session.uuid)) {
+				group.members.add(session.uuid);
+				changed.add(group);
+			}
+		}
+
+		store.changed();
+		for (Store.Group group : changed) {
+			tellGroup(group);
+		}
+
+		sendGroups(session.uuid, true);
+	}
+
+	/** A line like "Alex added Sam" in the group's chat. */
+	private void groupEvent(Session session, Store.Group group, String text) {
+		JsonObject out = groupMessagePacket(session, group, UUID.randomUUID().toString(), "text", text);
+		out.addProperty("event", true);
+		for (String uuid : group.members) {
+			Session target = online.get(uuid);
+			if (!(target != null && send(target, out))) {
+				store.enqueue(uuid, out, false);
+			}
+		}
+	}
+
+	private JsonObject groupMessagePacket(Session session, Store.Group group, String id, String kind, String body) {
+		JsonObject out = packet("msg");
+		out.addProperty("from", session.uuid);
+		out.addProperty("name", store.get(session.uuid).name);
+		out.addProperty("group", "g:" + group.id);
+		out.addProperty("gname", group.name);
+		out.addProperty("id", id);
+		out.addProperty("kind", kind);
+		out.addProperty("body", body);
+		out.addProperty("time", System.currentTimeMillis());
+		return out;
+	}
+
+	private void groupMessage(Session session, String to, String id, String kind, String body, boolean photo) {
+		Store.Group group = store.group(to.substring(2));
+		if (group == null || !group.members.contains(session.uuid)) {
+			JsonObject fail = packet("msg_fail");
+			fail.addProperty("id", id);
+			fail.addProperty("reason", "not_in_group");
+			send(session, fail);
+			return;
+		}
+
+		JsonObject out = groupMessagePacket(session, group, id, kind, body);
+		boolean delivered = false;
+		for (String uuid : recipients(group, session.uuid)) {
+			Store.User them = store.get(uuid);
+			if (them == null || photo && "nobody".equals(them.photosFrom)) {
+				continue;
+			}
+
+			Session target = online.get(uuid);
+			if (target != null && send(target, out)) {
+				delivered = true;
+			} else {
+				store.enqueue(uuid, out, photo);
+			}
+		}
+
+		JsonObject ack = packet("msg_ack");
+		ack.addProperty("id", id);
+		ack.addProperty("delivered", delivered);
+		send(session, ack);
+	}
+
+	/** Tells every member who is in the group now. */
+	private void tellGroup(Store.Group group) {
+		for (String uuid : group.members) {
+			sendGroups(uuid);
+		}
+	}
+
+	private void sendGroups(String uuid) {
+		sendGroups(uuid, false);
+	}
+
+	/** @param restored whether this answers the phone's own list of groups, after which the phone trusts it fully */
+	private void sendGroups(String uuid, boolean restored) {
+		Session session = online.get(uuid);
+		if (session == null) {
+			return;
+		}
+
+		JsonArray list = new JsonArray();
+		for (Store.Group group : store.groupsOf(uuid)) {
+			JsonObject g = new JsonObject();
+			g.addProperty("id", "g:" + group.id);
+			g.addProperty("name", group.name);
+			g.addProperty("owner", group.owner);
+			java.util.Set<String> everyone = new java.util.LinkedHashSet<>(group.members);
+			everyone.addAll(group.pending);
+			g.add("members", people(everyone));
+			Room room = rooms.get(group.id);
+			g.addProperty("calling", room != null);
+			list.add(g);
+		}
+
+		JsonObject out = packet("groups");
+		out.add("list", list);
+		out.addProperty("restored", restored);
+		send(session, out);
+	}
+
+	// ---- group calls ----
+
+	private void startGroupCall(Session session, String id, boolean video) {
+		Store.Group group = store.group(id);
+		if (group == null || !group.members.contains(session.uuid) || session.call != null || session.room != null) {
+			return;
+		}
+
+		Room room = rooms.get(id);
+		boolean fresh = room == null;
+		if (fresh) {
+			room = new Room(id, video);
+			rooms.put(id, room);
+		}
+
+		if (!sitDown(session, room)) {
+			return;
+		}
+
+		if (!fresh) {
+			return; // a call was already going: this just joins it
+		}
+
+		Store.User me = store.get(session.uuid);
+		for (String uuid : recipients(group, session.uuid)) {
+			Session target = online.get(uuid);
+			if (target == null || target.call != null || target.room != null) {
+				continue;
+			}
+
+			room.rung.add(uuid);
+			JsonObject ring = packet("gring");
+			ring.addProperty("group", "g:" + id);
+			ring.addProperty("name", group.name);
+			ring.addProperty("from", session.uuid);
+			ring.addProperty("fromName", me.name);
+			ring.addProperty("video", video);
+			send(target, ring);
+		}
+
+		Room ringing = room;
+		room.ringing = timer.schedule(() -> {
+			synchronized (this) {
+				stopRinging(ringing);
+			}
+		}, RING_SECONDS, TimeUnit.SECONDS);
+		tellGroup(group);
+	}
+
+	private void joinGroupCall(Session session, String id) {
+		Store.Group group = store.group(id);
+		Room room = rooms.get(id);
+		if (group == null || room == null || !group.members.contains(session.uuid) && !group.pending.contains(session.uuid)
+			|| session.call != null || session.room != null) {
+			JsonObject gone = packet("gring_end");
+			gone.addProperty("group", "g:" + id);
+			send(session, gone);
+			return;
+		}
+
+		room.rung.remove(session.uuid);
+		sitDown(session, room);
+	}
+
+	private boolean sitDown(Session session, Room room) {
+		for (int i = 0; i < MAX_ROOM; i++) {
+			if (room.seats[i] == null) {
+				room.seats[i] = session;
+				session.room = room;
+				session.seat = i;
+				session.camera = true;
+				sendRoom(room);
+				return true;
+			}
+		}
+
+		error(session, "That call is full");
+		return false;
+	}
+
+	private void leaveRoom(Session session) {
+		Room room = session.room;
+		if (room == null) {
+			return;
+		}
+
+		room.seats[session.seat] = null;
+		session.room = null;
+		session.seat = -1;
+		if (room.empty()) {
+			rooms.remove(room.group);
+			stopRinging(room);
+			Store.Group group = store.group(room.group);
+			if (group != null) {
+				tellGroup(group);
+			}
+		} else {
+			sendRoom(room);
+		}
+	}
+
+	/** Stops ringing the people who haven't joined. */
+	private void stopRinging(Room room) {
+		if (room.ringing != null) {
+			room.ringing.cancel(false);
+			room.ringing = null;
+		}
+
+		for (String uuid : room.rung) {
+			Session target = online.get(uuid);
+			if (target != null) {
+				JsonObject gone = packet("gring_end");
+				gone.addProperty("group", "g:" + room.group);
+				send(target, gone);
+			}
+		}
+
+		room.rung.clear();
+	}
+
+	/** Tells everyone in the call who is there, in which seat, and whose camera is on. */
+	private void sendRoom(Room room) {
+		JsonArray people = new JsonArray();
+		for (int i = 0; i < MAX_ROOM; i++) {
+			Session seat = room.seats[i];
+			if (seat != null) {
+				JsonObject person = new JsonObject();
+				person.addProperty("seat", i);
+				person.addProperty("uuid", seat.uuid);
+				person.addProperty("name", store.get(seat.uuid).name);
+				person.addProperty("camera", seat.camera);
+				people.add(person);
+			}
+		}
+
+		JsonObject out = packet("groom");
+		out.addProperty("group", "g:" + room.group);
+		out.addProperty("video", room.video);
+		out.add("people", people);
+		for (Session seat : room.seats) {
+			if (seat != null) {
+				send(seat, out);
+			}
+		}
+	}
+
+	/** Sound and pictures in a group call go to everyone else in it, marked with the sender's seat. */
+	private void sendToRoom(Session session, ByteBuffer data, int size) {
+		byte kind = data.get(data.position());
+		boolean video = kind == 2;
+		if (kind != 1 && kind != 3 && !video || size > (video ? MAX_VIDEO_FRAME : MAX_AUDIO_FRAME)) {
+			return;
+		}
+
+		session.refill();
+		if (session.mediaBudget < size) {
+			return;
+		}
+
+		session.mediaBudget -= size;
+		ByteBuffer marked = ByteBuffer.allocate(size + 2);
+		marked.put((byte)(video ? 5 : 4));
+		marked.put((byte)session.seat);
+		marked.put(data.duplicate());
+		marked.flip();
+		for (Session seat : session.room.seats) {
+			if (seat != null && seat != session && seat.socket.isOpen() && !(video && seat.socket.hasBufferedData())) {
+				seat.socket.send(marked.duplicate());
+			}
+		}
+	}
+
 	// ---- helpers ----
 
 	private static JsonObject packet(String type) {
 		JsonObject o = new JsonObject();
 		o.addProperty("t", type);
 		return o;
+	}
+
+	/** A group's id from a request, with or without the "g:" phones put in front of it. */
+	private static String groupId(JsonObject o) {
+		String id = string(o, "group");
+		return id.startsWith("g:") ? id.substring(2) : id;
 	}
 
 	private static String string(JsonObject o, String key) {

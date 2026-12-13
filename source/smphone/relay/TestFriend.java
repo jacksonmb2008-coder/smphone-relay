@@ -32,6 +32,12 @@ public final class TestFriend extends WebSocketClient {
 	private final String secret;
 	private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
 	private volatile boolean inCall;
+	/** In a group call, and whether it's FaceTime. */
+	private volatile boolean inRoom;
+	private volatile boolean roomVideo;
+	/** Whether a real player has been on this group call yet. */
+	private volatile boolean sawPlayer;
+	private volatile String myUuid = "";
 	private volatile boolean video;
 	private int frame;
 	/** Set while the bot has gone offline on purpose; it comes back after a while. */
@@ -63,6 +69,8 @@ public final class TestFriend extends WebSocketClient {
 	/** Starts the bot inside the relay, so players can try every feature with no friends online. */
 	static void startBuiltIn(int port, String secret) {
 		new TestFriend(URI.create("ws://127.0.0.1:" + port), "TestFriend", secret).connect();
+		// A second one, so there's someone to make a group with.
+		new TestFriend(URI.create("ws://127.0.0.1:" + port), "TestBuddy", secret).connect();
 	}
 
 	private void say(String type, String... pairs) {
@@ -104,6 +112,102 @@ public final class TestFriend extends WebSocketClient {
 		}, 1500, TimeUnit.MILLISECONDS);
 	}
 
+	/** Commands for trying phone features with a friend. Returns false for anything else. */
+	private boolean handleTrick(String from, String body) {
+		switch (body) {
+			case "send me a photo" -> {
+				try {
+					timer.schedule(() -> sendPhoto(from), 1, TimeUnit.SECONDS);
+					text(from, "Sending you one!");
+				} catch (Exception e) {
+					text(from, "Couldn't take a photo");
+				}
+			}
+			case "photos off", "photos on" -> {
+				JsonObject privacy = new JsonObject();
+				privacy.addProperty("t", "privacy");
+				privacy.addProperty("photos", body.equals("photos off") ? "nobody" : "friends");
+				send(GSON.toJson(privacy));
+				text(from, body.equals("photos off") ? "OK, nobody can send me photos now. Say \"photos on\" to undo." : "OK, friends can send me photos again.");
+			}
+			case "phone out", "phone flip", "phone spin", "phone toss", "phone twirl", "phone away" -> {
+				JsonObject pose = new JsonObject();
+				pose.addProperty("t", "pose");
+				pose.addProperty("out", !body.equals("phone away"));
+				pose.addProperty("trick", body.equals("phone flip") ? "flip" : body.equals("phone spin") ? "spin" : body.equals("phone toss") ? "toss" : body.equals("phone twirl") ? "twirl" : "");
+				send(GSON.toJson(pose));
+				text(from, body.equals("phone away") ? "Put my phone away." : "Took my phone out.");
+			}
+			default -> {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/** Group chats: it answers people (never another bot, so two of them can't talk forever) and can start a call. */
+	private void groupMessage(JsonObject in) {
+		String group = in.get("group").getAsString();
+		String fromName = in.get("name").getAsString();
+		String body = in.get("body").getAsString().trim().toLowerCase(java.util.Locale.ROOT);
+		if (in.get("from").getAsString().equals(myUuid) || fromName.startsWith("Test") || in.has("event") && in.get("event").getAsBoolean()) {
+			return;
+		}
+
+		if (in.get("kind").getAsString().equals("photo")) {
+			say("msg", "to", group, "id", UUID.randomUUID().toString(), "kind", "text", "body", name + " likes the photo!");
+		} else if (body.contains("call us")) {
+			JsonObject call = new JsonObject();
+			call.addProperty("t", "gcall");
+			call.addProperty("group", group);
+			call.addProperty("video", !body.contains("voice"));
+			timer.schedule(() -> send(GSON.toJson(call)), 1, TimeUnit.SECONDS);
+			// Hang up if nobody picks up.
+			timer.schedule(() -> {
+				if (!sawPlayer) {
+					inRoom = false;
+					say("gcall_leave");
+				}
+			}, 35, TimeUnit.SECONDS);
+		} else if (body.equals("leave") || body.equals("leave the group")) {
+			say("group_leave", "group", group);
+		} else {
+			say("msg", "to", group, "id", UUID.randomUUID().toString(), "kind", "text", "body", name + " here! You said: " + in.get("body").getAsString());
+		}
+	}
+
+	/** A photo of a little scene, sent like a phone sends one. */
+	private void sendPhoto(String to) {
+		try {
+			int w = 540;
+			int h = 960;
+			BufferedImage image = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+			Graphics2D g = image.createGraphics();
+			g.setPaint(new GradientPaint(0, 0, new Color(0x7FB2F0), 0, h * 0.6F, new Color(0xCFE6FF)));
+			g.fillRect(0, 0, w, h);
+			g.setColor(new Color(0xFFE27A));
+			g.fillOval(360, 120, 110, 110);
+			g.setColor(new Color(0x5DA130));
+			g.fillRect(0, (int)(h * 0.62), w, h);
+			g.setColor(new Color(0x79553A));
+			g.fillRect(0, (int)(h * 0.66), w, h);
+			g.setColor(new Color(0x4A7A1E));
+			g.fillRect(90, 380, 120, 190);
+			g.setColor(new Color(0x6B4A2D));
+			g.fillRect(135, 570, 30, 30);
+			g.setColor(Color.WHITE);
+			g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 40));
+			g.drawString("Hi from " + name + "!", 60, 820);
+			g.dispose();
+			ByteArrayOutputStream out = new ByteArrayOutputStream();
+			ImageIO.write(image, "jpg", out);
+			say("msg", "to", to, "id", UUID.randomUUID().toString(), "kind", "photo", "body", java.util.Base64.getEncoder().encodeToString(out.toByteArray()));
+		} catch (Exception e) {
+			System.err.println("Could not send a photo: " + e);
+		}
+	}
+
 	private void text(String to, String body) {
 		say("msg", "to", to, "id", UUID.randomUUID().toString(), "kind", "text", "body", body);
 	}
@@ -125,23 +229,33 @@ public final class TestFriend extends WebSocketClient {
 
 				say("auth", "name", name);
 			}
-			case "ready" -> System.out.println(name + " is online. Add \"" + name + "\" in your phone's Contacts.");
+			case "ready" -> {
+				myUuid = in.get("uuid").getAsString();
+				System.out.println(name + " is online. Add \"" + name + "\" in your phone's Contacts.");
+			}
 			case "contacts" -> {
 				JsonArray requests = in.getAsJsonArray("requests");
 				for (JsonElement e : requests) {
 					String uuid = e.getAsJsonObject().get("uuid").getAsString();
 					say("friend_accept", "uuid", uuid);
-					text(uuid, "Hey! Text me \"call me\" for FaceTime, \"voice call me\", or \"brb\" to see me go offline. I play chess too!");
+					text(uuid, "Hey! Text me \"call me\" for FaceTime, \"voice call me\", \"brb\" to see me go offline, \"send me a photo\", or \"photos off\". I play chess too!");
 				}
 			}
 			case "msg" -> {
 				String from = in.get("from").getAsString();
+				if (in.has("group")) {
+					groupMessage(in);
+					return;
+				}
+
 				if (in.get("kind").getAsString().equals("game")) {
 					playChess(from, in.get("body").getAsString());
 				} else 				if (in.get("kind").getAsString().equals("photo")) {
 					text(from, "Nice photo!");
 				} else if (in.get("kind").getAsString().equals("clip")) {
 					text(from, "Got your video message!");
+				} else if (handleTrick(from, in.get("body").getAsString().trim().toLowerCase(java.util.Locale.ROOT))) {
+					// Phone tricks, photos and privacy, for trying the phone with a friend.
 				} else if (in.get("body").getAsString().trim().equalsIgnoreCase("brb")) {
 					// Goes offline for a bit, so you can try calling a friend who isn't playing.
 					text(from, "Going offline for " + AWAY_SECONDS + " seconds. Call me to leave a video message!");
@@ -164,6 +278,31 @@ public final class TestFriend extends WebSocketClient {
 			}
 			case "call_video" -> video = true;
 			case "call_ended" -> inCall = false;
+			// Group calls: it joins when rung, and leaves once it's the only one left.
+			case "gring" -> {
+				String group = in.get("group").getAsString();
+				timer.schedule(() -> say("gcall_join", "group", group), 1500, TimeUnit.MILLISECONDS);
+			}
+			case "groom" -> {
+				JsonArray people = in.getAsJsonArray("people");
+				boolean me = false;
+				boolean player = false;
+				for (JsonElement p : people) {
+					JsonObject o = p.getAsJsonObject();
+					me |= o.get("uuid").getAsString().equals(myUuid);
+					player |= !o.get("name").getAsString().startsWith("Test");
+				}
+
+				roomVideo = in.get("video").getAsBoolean();
+				inRoom = me && people.size() > 1;
+				sawPlayer |= player;
+				if (me && sawPlayer && !player) {
+					// Every real player has gone: the bots don't stay on a call with just each other.
+					sawPlayer = false;
+					inRoom = false;
+					say("gcall_leave");
+				}
+			}
 			default -> {
 			}
 		}
@@ -172,13 +311,21 @@ public final class TestFriend extends WebSocketClient {
 	@Override
 	public void onMessage(ByteBuffer data) {
 		byte kind = data.get(data.position());
+		if (inRoom && kind == 4 && data.remaining() > 3) {
+			// Someone's voice in a group call: send it back, so everyone hears it twice.
+			ByteBuffer voice = data.duplicate();
+			voice.position(voice.position() + 2);
+			send(voice);
+			return;
+		}
+
 		if (inCall && (kind == 1 || kind == 3)) {
 			send(data); // your voice, straight back to you
 		}
 	}
 
 	private void sendPicture() {
-		if (!inCall || !video || !isOpen()) {
+		if (!(inCall && video || inRoom && roomVideo) || !isOpen()) {
 			return;
 		}
 

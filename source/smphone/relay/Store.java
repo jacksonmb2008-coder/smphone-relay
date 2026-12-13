@@ -34,6 +34,21 @@ final class Store {
 		String code;
 		/** True when this person only takes friend requests by code, not by username. */
 		boolean codeOnly;
+		/** Who may send this person photos: "friends" (anyone on their friend list) or "nobody". */
+		String photosFrom = "friends";
+	}
+
+	/** A group chat. Members can message it, call it, add their own friends and leave. */
+	static final class Group {
+		String id;
+		String name;
+		String owner;
+		Set<String> members = new LinkedHashSet<>();
+		/**
+		 * People a member's phone says are in the group, after the relay forgot it (see Relay#restoreGroups). They join
+		 * properly once their own phone says so too; until then only their friends' messages reach them.
+		 */
+		Set<String> pending = new LinkedHashSet<>();
 	}
 
 	private static final Gson GSON = new Gson();
@@ -42,6 +57,7 @@ final class Store {
 	private final Map<String, User> users = new LinkedHashMap<>();
 	private final Map<String, String> uuidByName = new HashMap<>();
 	private final Map<String, String> uuidByCode = new HashMap<>();
+	private final Map<String, Group> groups = new LinkedHashMap<>();
 	private boolean dirty;
 
 	Store(Path file) {
@@ -64,6 +80,63 @@ final class Store {
 				throw new UncheckedIOException(e);
 			}
 		}
+
+		loadGroups();
+	}
+
+	private Path groupsFile() {
+		return file.resolveSibling("groups.json");
+	}
+
+	private void loadGroups() {
+		Path path = groupsFile();
+		if (!Files.exists(path)) {
+			return;
+		}
+
+		try {
+			List<Group> saved = GSON.fromJson(Files.readString(path), new TypeToken<List<Group>>() {}.getType());
+			for (Group group : saved) {
+				if (group.pending == null) {
+					group.pending = new LinkedHashSet<>();
+				}
+
+				groups.put(group.id, group);
+			}
+		} catch (IOException e) {
+			throw new UncheckedIOException(e);
+		}
+	}
+
+	Group group(String id) {
+		return groups.get(id);
+	}
+
+	Group newGroup(String id, String name, String owner) {
+		Group group = new Group();
+		group.id = id;
+		group.name = name;
+		group.owner = owner;
+		groups.put(id, group);
+		dirty = true;
+		return group;
+	}
+
+	void removeGroup(String id) {
+		groups.remove(id);
+		dirty = true;
+	}
+
+	/** The groups someone is properly in. */
+	List<Group> groupsOf(String uuid) {
+		List<Group> list = new ArrayList<>();
+		for (Group group : groups.values()) {
+			if (group.members.contains(uuid)) {
+				list.add(group);
+			}
+		}
+
+		return list;
 	}
 
 	private static String key(String name) {
@@ -139,6 +212,9 @@ final class Store {
 		Path temp = parent.resolve(file.getFileName() + ".tmp");
 		Files.writeString(temp, GSON.toJson(new ArrayList<>(users.values())));
 		Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING);
+		Path groupsTemp = parent.resolve("groups.json.tmp");
+		Files.writeString(groupsTemp, GSON.toJson(new ArrayList<>(groups.values())));
+		Files.move(groupsTemp, groupsFile(), StandardCopyOption.REPLACE_EXISTING);
 		dirty = false;
 	}
 }
