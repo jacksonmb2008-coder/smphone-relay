@@ -146,6 +146,16 @@ public final class Relay extends WebSocketServer {
 		if (testFriend) {
 			TestFriend.startBuiltIn(getPort(), botSecret);
 		}
+
+		// A free Render server sleeps after 15 minutes with no visitors, and the next player then waits a minute for it to
+		// wake. Visiting our own public address every 10 minutes keeps it awake (Render sets this address for us).
+		String publicUrl = System.getenv("RENDER_EXTERNAL_URL");
+		if (publicUrl != null && !publicUrl.isBlank()) {
+			HttpRequest visit = HttpRequest.newBuilder(URI.create(publicUrl)).timeout(Duration.ofSeconds(30)).build();
+			// The answer doesn't matter (a plain visit isn't a phone, so it is turned away); arriving is what counts.
+			timer.scheduleWithFixedDelay(() -> http.sendAsync(visit, HttpResponse.BodyHandlers.discarding()), 10, 10, TimeUnit.MINUTES);
+			System.out.println("Keeping awake by visiting " + publicUrl + " every 10 minutes");
+		}
 	}
 
 	@Override
@@ -212,7 +222,7 @@ public final class Relay extends WebSocketServer {
 
 			byte kind = data.get(data.position());
 			boolean video = kind == 2;
-			if (kind != 1 && !video || size > (video ? MAX_VIDEO_FRAME : MAX_AUDIO_FRAME)) {
+			if (kind != 1 && kind != 3 && !video || size > (video ? MAX_VIDEO_FRAME : MAX_AUDIO_FRAME)) {
 				return;
 			}
 

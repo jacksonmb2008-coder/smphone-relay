@@ -43,7 +43,7 @@ public final class TestFriend extends WebSocketClient {
 		super(relay);
 		this.name = name;
 		this.secret = secret;
-		timer.scheduleWithFixedDelay(this::sendPicture, 0, 100, TimeUnit.MILLISECONDS);
+		timer.scheduleWithFixedDelay(this::sendPicture, 0, 150, TimeUnit.MILLISECONDS);
 	}
 
 	public static void main(String[] args) throws Exception {
@@ -129,7 +129,8 @@ public final class TestFriend extends WebSocketClient {
 
 	@Override
 	public void onMessage(ByteBuffer data) {
-		if (inCall && data.get(data.position()) == 1) {
+		byte kind = data.get(data.position());
+		if (inCall && (kind == 1 || kind == 3)) {
 			send(data); // your voice, straight back to you
 		}
 	}
