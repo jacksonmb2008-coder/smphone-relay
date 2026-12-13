@@ -595,7 +595,7 @@ public final class Relay extends WebSocketServer {
 		boolean clip = kind.equals("clip");
 		boolean photo = kind.equals("photo") || clip; // both are big, so both count towards the inbox's photo limit
 		int max = clip ? MAX_CLIP : photo ? MAX_PHOTO : MAX_TEXT;
-		if (!photo && !kind.equals("text") || id.length() > 64 || body.isEmpty() || body.length() > max) {
+		if (!photo && !kind.equals("text") && !kind.equals("game") || id.length() > 64 || body.isEmpty() || body.length() > max) {
 			error(session, "That message is too big to send");
 			return;
 		}

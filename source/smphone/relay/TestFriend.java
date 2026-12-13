@@ -75,6 +75,35 @@ public final class TestFriend extends WebSocketClient {
 		send(GSON.toJson(o));
 	}
 
+	/** Plays its move in a chess game a friend sent (not very well: it only looks two moves ahead). */
+	private void playChess(String from, String body) {
+		ChessMatch match = ChessMatch.parse(body);
+		if (match == null) {
+			return;
+		}
+
+		boolean iAmWhite = !match.white().equals(from);
+		ChessRules position = match.position();
+		if (match.ended()) {
+			if (match.moves().size() > 0 || !match.resigned().isEmpty()) {
+				text(from, "Good game! Open Chess and tap me to play again");
+			}
+
+			return;
+		}
+
+		if (position.whiteToMove != iAmWhite) {
+			return;
+		}
+
+		timer.schedule(() -> {
+			ChessRules.Move move = position.bestMove(2, new java.util.Random());
+			if (move != null) {
+				say("msg", "to", from, "id", UUID.randomUUID().toString(), "kind", "game", "body", match.with(move).toString());
+			}
+		}, 1500, TimeUnit.MILLISECONDS);
+	}
+
 	private void text(String to, String body) {
 		say("msg", "to", to, "id", UUID.randomUUID().toString(), "kind", "text", "body", body);
 	}
@@ -102,12 +131,14 @@ public final class TestFriend extends WebSocketClient {
 				for (JsonElement e : requests) {
 					String uuid = e.getAsJsonObject().get("uuid").getAsString();
 					say("friend_accept", "uuid", uuid);
-					text(uuid, "Hey! Text me \"call me\" for FaceTime, \"voice call me\", or \"brb\" to see me go offline");
+					text(uuid, "Hey! Text me \"call me\" for FaceTime, \"voice call me\", or \"brb\" to see me go offline. I play chess too!");
 				}
 			}
 			case "msg" -> {
 				String from = in.get("from").getAsString();
-				if (in.get("kind").getAsString().equals("photo")) {
+				if (in.get("kind").getAsString().equals("game")) {
+					playChess(from, in.get("body").getAsString());
+				} else 				if (in.get("kind").getAsString().equals("photo")) {
 					text(from, "Nice photo!");
 				} else if (in.get("kind").getAsString().equals("clip")) {
 					text(from, "Got your video message!");
