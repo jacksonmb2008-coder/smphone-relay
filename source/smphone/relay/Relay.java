@@ -295,6 +295,7 @@ public final class Relay extends WebSocketServer {
 		HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(12)).build();
 		http.sendAsync(request, HttpResponse.BodyHandlers.ofString()).whenComplete((response, failure) -> {
 			if (failure != null || response.statusCode() != 200 || response.body().isBlank()) {
+				System.out.println("Login refused for " + name + ": " + (failure != null ? failure : "Mojang answered " + response.statusCode()));
 				session.socket.close(4003, "Minecraft could not confirm this account");
 				return;
 			}
@@ -317,6 +318,9 @@ public final class Relay extends WebSocketServer {
 		}
 
 		session.uuid = uuid;
+		if (!dev) {
+			System.out.println("Signed in: " + name);
+		}
 		Session old = online.put(uuid, session);
 		if (old != null) {
 			if (old.call != null) {

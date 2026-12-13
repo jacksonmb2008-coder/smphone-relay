@@ -5,4 +5,4 @@ COPY lib/ lib/
 # Render tells the relay which port to use through $PORT.
 ENV PORT=10000
 EXPOSE 10000
-CMD ["sh", "-c", "exec java -Xmx256m -cp 'lib/*' smphone.relay.Relay --data /tmp/smphone/users.json"]
+CMD ["sh", "-c", "exec java -Djava.net.preferIPv4Stack=true -Xmx256m -cp 'lib/*' smphone.relay.Relay --data /tmp/smphone/users.json"]
