@@ -177,6 +177,51 @@ public final class TestFriend extends WebSocketClient {
 		}
 	}
 
+	/** Poof: it opens your snap (and screenshots it if your caption asks), then snaps you back. */
+	private void gotSnap(String from, String id, String body) {
+		String[] parts = body.split("\\|", 4);
+		String caption = parts.length > 3 ? parts[3].toLowerCase(java.util.Locale.ROOT) : "";
+		timer.schedule(() -> {
+			if (caption.contains("screenshot")) {
+				say("msg", "to", from, "id", UUID.randomUUID().toString(), "kind", "snapnote", "body", "shot|" + id);
+			}
+
+			say("msg", "to", from, "id", UUID.randomUUID().toString(), "kind", "snapnote", "body", "opened|" + id);
+		}, 2, TimeUnit.SECONDS);
+		timer.schedule(() -> sendSnap(from), 4, TimeUnit.SECONDS);
+	}
+
+	/** A snap of a little sunset, like a phone sends one. */
+	private void sendSnap(String to) {
+		try {
+			int w = 540;
+			int h = 960;
+			BufferedImage image = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+			Graphics2D g = image.createGraphics();
+			g.setPaint(new GradientPaint(0, 0, new Color(0x3B2A8F), 0, h * 0.6F, new Color(0xFF8A5B)));
+			g.fillRect(0, 0, w, h);
+			g.setColor(new Color(0xFFD45C));
+			g.fillOval(190, 430, 160, 160);
+			g.setColor(new Color(0x2F5D1E));
+			g.fillRect(0, (int)(h * 0.6), w, h);
+			g.setColor(new Color(0x3E2A1A));
+			for (int x = 30; x < w; x += 120) {
+				g.fillRect(x, 500, 22, 80);
+				g.setColor(new Color(0x24461A));
+				g.fillRect(x - 30, 430, 82, 80);
+				g.setColor(new Color(0x3E2A1A));
+			}
+
+			g.dispose();
+			ByteArrayOutputStream out = new ByteArrayOutputStream();
+			ImageIO.write(image, "jpg", out);
+			String data = java.util.Base64.getEncoder().encodeToString(out.toByteArray());
+			say("msg", "to", to, "id", UUID.randomUUID().toString(), "kind", "snap", "body", "poof1|5|" + data + "|Sunset from " + name + "!");
+		} catch (Exception e) {
+			System.err.println("Could not send a snap: " + e);
+		}
+	}
+
 	/** A photo of a little scene, sent like a phone sends one. */
 	private void sendPhoto(String to) {
 		try {
@@ -238,13 +283,27 @@ public final class TestFriend extends WebSocketClient {
 				for (JsonElement e : requests) {
 					String uuid = e.getAsJsonObject().get("uuid").getAsString();
 					say("friend_accept", "uuid", uuid);
-					text(uuid, "Hey! Text me \"call me\" for FaceTime, \"voice call me\", \"brb\" to see me go offline, \"send me a photo\", or \"photos off\". I play chess too!");
+					text(uuid, "Hey! Text me \"call me\" for FaceTime, \"voice call me\", \"brb\" to see me go offline, \"send me a photo\", \"send me a snap\", or \"photos off\". I play chess too, and I use Poof!");
 				}
 			}
 			case "msg" -> {
 				String from = in.get("from").getAsString();
 				if (in.has("group")) {
 					groupMessage(in);
+					return;
+				}
+
+				if (in.get("kind").getAsString().equals("snap")) {
+					gotSnap(from, in.get("id").getAsString(), in.get("body").getAsString());
+					return;
+				}
+
+				if (in.get("kind").getAsString().equals("snapnote")) {
+					return;
+				}
+
+				if (in.get("body").getAsString().trim().equalsIgnoreCase("send me a snap")) {
+					sendSnap(from);
 					return;
 				}
 

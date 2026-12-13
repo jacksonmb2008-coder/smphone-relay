@@ -655,7 +655,8 @@ public final class Relay extends WebSocketServer {
 		}
 
 		Store.User them = store.get(to);
-		if (kind.equals("photo") && them != null && "nobody".equals(them.photosFrom)) {
+		// Poof snaps are photos too: they follow the same "who may send me photos" setting.
+		if ((kind.equals("photo") || kind.equals("snap")) && them != null && "nobody".equals(them.photosFrom)) {
 			JsonObject fail = packet("msg_fail");
 			fail.addProperty("id", id);
 			fail.addProperty("reason", "photos_off");
@@ -664,9 +665,10 @@ public final class Relay extends WebSocketServer {
 		}
 
 		boolean clip = kind.equals("clip");
-		boolean photo = kind.equals("photo") || clip; // both are big, so both count towards the inbox's photo limit
+		boolean photo = kind.equals("photo") || kind.equals("snap") || clip; // all big, so all count towards the inbox's photo limit
 		int max = clip ? MAX_CLIP : photo ? MAX_PHOTO : MAX_TEXT;
-		if (!photo && !kind.equals("text") && !kind.equals("game") || id.length() > 64 || body.isEmpty() || body.length() > max) {
+		// "snapnote" tells a friend their snap was opened, or screenshotted.
+		if (!photo && !kind.equals("text") && !kind.equals("game") && !kind.equals("snapnote") || id.length() > 64 || body.isEmpty() || body.length() > max) {
 			error(session, "That message is too big to send");
 			return;
 		}
