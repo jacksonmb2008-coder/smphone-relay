@@ -152,7 +152,7 @@ public final class Relay extends WebSocketServer {
 		timer.schedule(() -> {
 			synchronized (this) {
 				if (session.uuid == null) {
-					socket.close(4001, "Login timed out");
+					kick(socket, 4001, "Login timed out");
 				}
 			}
 		}, 20, TimeUnit.SECONDS);
@@ -296,7 +296,7 @@ public final class Relay extends WebSocketServer {
 		http.sendAsync(request, HttpResponse.BodyHandlers.ofString()).whenComplete((response, failure) -> {
 			if (failure != null || response.statusCode() != 200 || response.body().isBlank()) {
 				System.out.println("Login refused for " + name + ": " + (failure != null ? failure : "Mojang answered " + response.statusCode()));
-				session.socket.close(4003, "Minecraft could not confirm this account");
+				kick(session.socket, 4003, "Minecraft could not confirm this account");
 				return;
 			}
 
@@ -307,9 +307,25 @@ public final class Relay extends WebSocketServer {
 					finishAuth(session, uuid, string(profile, "name"));
 				}
 			} catch (RuntimeException e) {
-				session.socket.close(4003, "Minecraft could not confirm this account");
+				kick(session.socket, 4003, "Minecraft could not confirm this account");
 			}
 		});
+	}
+
+	/**
+	 * Closes a connection with a reason. The reason is also sent as a message first, because some hosts (Render among
+	 * them) lose the reason in the closing handshake.
+	 */
+	private static void kick(org.java_websocket.WebSocket socket, int code, String reason) {
+		JsonObject bye = new JsonObject();
+		bye.addProperty("t", "bye");
+		bye.addProperty("code", code);
+		bye.addProperty("reason", reason);
+		if (socket.isOpen()) {
+			socket.send(bye.toString());
+		}
+
+		socket.close(code, reason);
 	}
 
 	private void finishAuth(Session session, String uuid, String name) {
@@ -327,7 +343,7 @@ public final class Relay extends WebSocketServer {
 				endCall(old.call, "disconnected");
 			}
 
-			old.socket.close(4002, "Signed in from another game");
+			kick(old.socket, 4002, "Signed in from another game");
 		}
 
 		Store.User user = store.login(uuid, name);
