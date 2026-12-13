@@ -1,0 +1,120 @@
+package smphone.relay;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonObject;
+import com.google.gson.reflect.TypeToken;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/** Everything the relay remembers: who is friends with whom, and messages waiting for someone who is offline. */
+final class Store {
+	static final int MAX_QUEUED = 200;
+	static final int MAX_QUEUED_PHOTOS = 10;
+
+	static final class User {
+		String uuid;
+		String name;
+		Set<String> friends = new LinkedHashSet<>();
+		Set<String> requests = new LinkedHashSet<>();
+		/** Who this person's phone says they are friends with (see Relay#restore). */
+		Set<String> claims = new LinkedHashSet<>();
+		List<JsonObject> queue = new ArrayList<>();
+	}
+
+	private static final Gson GSON = new Gson();
+
+	private final Path file;
+	private final Map<String, User> users = new LinkedHashMap<>();
+	private final Map<String, String> uuidByName = new HashMap<>();
+	private boolean dirty;
+
+	Store(Path file) {
+		this.file = file;
+		if (Files.exists(file)) {
+			try {
+				List<User> saved = GSON.fromJson(Files.readString(file), new TypeToken<List<User>>() {}.getType());
+				for (User user : saved) {
+					if (user.claims == null) {
+						user.claims = new LinkedHashSet<>();
+					}
+
+					users.put(user.uuid, user);
+					uuidByName.put(key(user.name), user.uuid);
+				}
+			} catch (IOException e) {
+				throw new UncheckedIOException(e);
+			}
+		}
+	}
+
+	private static String key(String name) {
+		return name.toLowerCase(Locale.ROOT);
+	}
+
+	User login(String uuid, String name) {
+		User user = users.computeIfAbsent(uuid, u -> new User());
+		if (user.name != null) {
+			uuidByName.remove(key(user.name), uuid);
+		}
+
+		user.uuid = uuid;
+		user.name = name;
+		uuidByName.put(key(name), uuid);
+		dirty = true;
+		return user;
+	}
+
+	User get(String uuid) {
+		return users.get(uuid);
+	}
+
+	User byName(String name) {
+		String uuid = uuidByName.get(key(name));
+		return uuid == null ? null : users.get(uuid);
+	}
+
+	boolean enqueue(String uuid, JsonObject message, boolean photo) {
+		List<JsonObject> queue = users.get(uuid).queue;
+		String id = message.get("id").getAsString();
+		if (queue.stream().anyMatch(m -> m.get("id").getAsString().equals(id))) {
+			return true; // already waiting: the sender is just trying again
+		}
+
+		long photos = queue.stream().filter(m -> m.get("kind").getAsString().equals("photo")).count();
+		if (queue.size() >= MAX_QUEUED || photo && photos >= MAX_QUEUED_PHOTOS) {
+			return false;
+		}
+
+		queue.add(message);
+		dirty = true;
+		return true;
+	}
+
+	void changed() {
+		dirty = true;
+	}
+
+	void saveIfChanged() throws IOException {
+		if (!dirty) {
+			return;
+		}
+
+		Path parent = file.toAbsolutePath().getParent();
+		Files.createDirectories(parent);
+		Path temp = parent.resolve(file.getFileName() + ".tmp");
+		Files.writeString(temp, GSON.toJson(new ArrayList<>(users.values())));
+		Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING);
+		dirty = false;
+	}
+}

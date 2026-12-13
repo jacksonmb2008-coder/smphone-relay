@@ -1,0 +1,171 @@
+package smphone.relay;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.awt.Color;
+import java.awt.Font;
+import java.awt.GradientPaint;
+import java.awt.Graphics2D;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import javax.imageio.ImageIO;
+import org.java_websocket.client.WebSocketClient;
+import org.java_websocket.handshake.ServerHandshake;
+
+/**
+ * A pretend player for trying the phone alone on a dev relay. It accepts every friend request, answers texts,
+ * picks up calls, streams a moving picture and plays your own voice back to you. Text it "call me" and it rings you.
+ */
+public final class TestFriend extends WebSocketClient {
+	private static final Gson GSON = new Gson();
+	private final String name;
+	private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
+	private volatile boolean inCall;
+	private volatile boolean video;
+	private int frame;
+
+	public TestFriend(URI relay, String name) {
+		super(relay);
+		this.name = name;
+		timer.scheduleWithFixedDelay(this::sendPicture, 0, 100, TimeUnit.MILLISECONDS);
+	}
+
+	public static void main(String[] args) throws Exception {
+		System.setProperty("java.awt.headless", "true");
+		String relay = args.length > 0 ? args[0] : "ws://127.0.0.1:8765";
+		String name = args.length > 1 ? args[1] : "TestFriend";
+		TestFriend friend = new TestFriend(URI.create(relay), name);
+		if (!friend.connectBlocking(10, TimeUnit.SECONDS)) {
+			System.err.println("Could not reach the relay at " + relay + ". Start it first.");
+			System.exit(1);
+		}
+	}
+
+	private void say(String type, String... pairs) {
+		JsonObject o = new JsonObject();
+		o.addProperty("t", type);
+		for (int i = 0; i < pairs.length; i += 2) {
+			o.addProperty(pairs[i], pairs[i + 1]);
+		}
+
+		send(GSON.toJson(o));
+	}
+
+	private void text(String to, String body) {
+		say("msg", "to", to, "id", UUID.randomUUID().toString(), "kind", "text", "body", body);
+	}
+
+	@Override
+	public void onMessage(String message) {
+		JsonObject in = JsonParser.parseString(message).getAsJsonObject();
+		switch (in.get("t").getAsString()) {
+			case "challenge" -> {
+				if (!in.get("dev").getAsBoolean()) {
+					System.err.println("The test friend only works with a relay started with --dev");
+					System.exit(1);
+				}
+
+				say("auth", "name", name);
+			}
+			case "ready" -> System.out.println(name + " is online. Add \"" + name + "\" in your phone's Contacts.");
+			case "contacts" -> {
+				JsonArray requests = in.getAsJsonArray("requests");
+				for (JsonElement e : requests) {
+					String uuid = e.getAsJsonObject().get("uuid").getAsString();
+					say("friend_accept", "uuid", uuid);
+					text(uuid, "Hey! Text me \"call me\" and I'll ring you");
+				}
+			}
+			case "msg" -> {
+				String from = in.get("from").getAsString();
+				if (in.get("kind").getAsString().equals("photo")) {
+					text(from, "Nice photo!");
+				} else if (in.get("body").getAsString().toLowerCase().contains("call me")) {
+					JsonObject call = new JsonObject();
+					call.addProperty("t", "call");
+					call.addProperty("to", from);
+					call.addProperty("video", true);
+					timer.schedule(() -> send(GSON.toJson(call)), 1, TimeUnit.SECONDS);
+				} else {
+					text(from, "You said: " + in.get("body").getAsString().substring(0, Math.min(200, in.get("body").getAsString().length())));
+				}
+			}
+			case "ring" -> timer.schedule(() -> say("call_accept"), 1500, TimeUnit.MILLISECONDS);
+			case "call_started" -> {
+				video = in.get("video").getAsBoolean();
+				inCall = true;
+			}
+			case "call_ended" -> inCall = false;
+			default -> {
+			}
+		}
+	}
+
+	@Override
+	public void onMessage(ByteBuffer data) {
+		if (inCall && data.get(data.position()) == 1) {
+			send(data); // your voice, straight back to you
+		}
+	}
+
+	private void sendPicture() {
+		if (!inCall || !video || !isOpen()) {
+			return;
+		}
+
+		try {
+			int w = 144;
+			int h = 256;
+			BufferedImage image = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+			Graphics2D g = image.createGraphics();
+			float hue = frame % 200 / 200F;
+			g.setPaint(new GradientPaint(0, 0, Color.getHSBColor(hue, 0.6F, 0.9F), w, h, Color.getHSBColor(hue + 0.3F, 0.8F, 0.4F)));
+			g.fillRect(0, 0, w, h);
+			int bounce = (int)(Math.abs(Math.sin(frame / 8.0)) * 70);
+			g.setColor(new Color(0xF2C9A0));
+			g.fillRect(42, 130 - bounce, 60, 60);
+			g.setColor(new Color(0x4A2F1B));
+			g.fillRect(42, 130 - bounce, 60, 16);
+			g.setColor(Color.WHITE);
+			g.fillRect(52, 156 - bounce, 12, 8);
+			g.fillRect(80, 156 - bounce, 12, 8);
+			g.setColor(new Color(0x3A4FC0));
+			g.fillRect(58, 156 - bounce, 6, 8);
+			g.fillRect(80, 156 - bounce, 6, 8);
+			g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 14));
+			g.setColor(Color.WHITE);
+			g.drawString("frame " + frame++, 36, 225);
+			g.dispose();
+			ByteArrayOutputStream out = new ByteArrayOutputStream();
+			out.write(2);
+			ImageIO.write(image, "jpg", out);
+			send(out.toByteArray());
+		} catch (Exception e) {
+			System.err.println("Could not send a picture: " + e);
+		}
+	}
+
+	@Override
+	public void onOpen(ServerHandshake handshake) {
+	}
+
+	@Override
+	public void onClose(int code, String reason, boolean remote) {
+		System.out.println("Disconnected" + (reason == null || reason.isBlank() ? "" : ": " + reason));
+		System.exit(0);
+	}
+
+	@Override
+	public void onError(Exception e) {
+		System.err.println("Test friend error: " + e);
+	}
+}
