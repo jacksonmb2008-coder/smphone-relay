@@ -34,6 +34,9 @@ public final class TestFriend extends WebSocketClient {
 	private volatile boolean inCall;
 	private volatile boolean video;
 	private int frame;
+	/** Set while the bot has gone offline on purpose; it comes back after a while. */
+	private volatile boolean away;
+	static final int AWAY_SECONDS = 20;
 
 	public TestFriend(URI relay, String name) {
 		this(relay, name, null);
@@ -99,13 +102,20 @@ public final class TestFriend extends WebSocketClient {
 				for (JsonElement e : requests) {
 					String uuid = e.getAsJsonObject().get("uuid").getAsString();
 					say("friend_accept", "uuid", uuid);
-					text(uuid, "Hey! Text me \"call me\" for FaceTime, or \"voice call me\"");
+					text(uuid, "Hey! Text me \"call me\" for FaceTime, \"voice call me\", or \"brb\" to see me go offline");
 				}
 			}
 			case "msg" -> {
 				String from = in.get("from").getAsString();
 				if (in.get("kind").getAsString().equals("photo")) {
 					text(from, "Nice photo!");
+				} else if (in.get("kind").getAsString().equals("clip")) {
+					text(from, "Got your video message!");
+				} else if (in.get("body").getAsString().trim().equalsIgnoreCase("brb")) {
+					// Goes offline for a bit, so you can try calling a friend who isn't playing.
+					text(from, "Going offline for " + AWAY_SECONDS + " seconds. Call me to leave a video message!");
+					away = true;
+					timer.schedule(() -> close(), 500, TimeUnit.MILLISECONDS);
 				} else if (in.get("body").getAsString().toLowerCase().contains("call me")) {
 					JsonObject call = new JsonObject();
 					call.addProperty("t", "call");
@@ -179,7 +189,9 @@ public final class TestFriend extends WebSocketClient {
 
 	@Override
 	public void onClose(int code, String reason, boolean remote) {
-		if (secret != null) {
+		if (secret != null || away) {
+			int wait = away ? AWAY_SECONDS : 5;
+			away = false;
 			// Inside the online relay: come back after a moment.
 			timer.schedule(() -> {
 				try {
@@ -187,7 +199,7 @@ public final class TestFriend extends WebSocketClient {
 				} catch (InterruptedException e) {
 					Thread.currentThread().interrupt();
 				}
-			}, 5, TimeUnit.SECONDS);
+			}, wait, TimeUnit.SECONDS);
 			return;
 		}
 

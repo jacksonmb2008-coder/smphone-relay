@@ -115,7 +115,7 @@ final class Store {
 			return true; // already waiting: the sender is just trying again
 		}
 
-		long photos = queue.stream().filter(m -> m.get("kind").getAsString().equals("photo")).count();
+		long photos = queue.stream().filter(m -> !m.get("kind").getAsString().equals("text")).count();
 		if (queue.size() >= MAX_QUEUED || photo && photos >= MAX_QUEUED_PHOTOS) {
 			return false;
 		}

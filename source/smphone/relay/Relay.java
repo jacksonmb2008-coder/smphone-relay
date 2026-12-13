@@ -44,6 +44,8 @@ public final class Relay extends WebSocketServer {
 	static final int MAX_FRAME = 700_000;
 	static final int MAX_TEXT = 1_000;
 	static final int MAX_PHOTO = 600_000;
+	/** A FaceTime video message: a few seconds of small pictures and sound. */
+	static final int MAX_CLIP = 650_000;
 	static final int MAX_AUDIO_FRAME = 2_000;
 	static final int MAX_VIDEO_FRAME = 60_000;
 	static final int RING_SECONDS = 30;
@@ -590,8 +592,10 @@ public final class Relay extends WebSocketServer {
 			return;
 		}
 
-		boolean photo = kind.equals("photo");
-		if (!photo && !kind.equals("text") || id.length() > 64 || body.isEmpty() || body.length() > (photo ? MAX_PHOTO : MAX_TEXT)) {
+		boolean clip = kind.equals("clip");
+		boolean photo = kind.equals("photo") || clip; // both are big, so both count towards the inbox's photo limit
+		int max = clip ? MAX_CLIP : photo ? MAX_PHOTO : MAX_TEXT;
+		if (!photo && !kind.equals("text") || id.length() > 64 || body.isEmpty() || body.length() > max) {
 			error(session, "That message is too big to send");
 			return;
 		}
