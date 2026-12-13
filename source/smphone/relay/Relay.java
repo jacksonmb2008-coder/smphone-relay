@@ -49,6 +49,10 @@ public final class Relay extends WebSocketServer {
 	private static final Gson GSON = new Gson();
 
 	private final boolean dev;
+	/** Lets the built-in TestFriend in without a Minecraft account. Made fresh each start and never leaves the relay. */
+	final String botSecret = UUID.randomUUID().toString();
+	private volatile String botUuid;
+	private boolean testFriend;
 	private final Store store;
 	private final Map<String, Session> online = new HashMap<>();
 	private final SecureRandom random = new SecureRandom();
@@ -117,11 +121,13 @@ public final class Relay extends WebSocketServer {
 		int port = Integer.parseInt(System.getenv().getOrDefault("PORT", "8765"));
 		String data = "relay-data/users.json";
 		boolean dev = false;
+		boolean testFriend = false;
 		for (int i = 0; i < args.length; i++) {
 			switch (args[i]) {
 				case "--port" -> port = Integer.parseInt(args[++i]);
 				case "--data" -> data = args[++i];
 				case "--dev" -> dev = true;
+				case "--test-friend" -> testFriend = true;
 				default -> throw new IllegalArgumentException("Unknown option: " + args[i]);
 			}
 		}
@@ -129,6 +135,7 @@ public final class Relay extends WebSocketServer {
 		// Dev mode trusts whatever name a phone claims, so it must never be reachable from other machines.
 		InetSocketAddress address = dev ? new InetSocketAddress("127.0.0.1", port) : new InetSocketAddress(port);
 		Relay relay = new Relay(address, Path.of(data), dev);
+		relay.testFriend = testFriend;
 		Runtime.getRuntime().addShutdownHook(new Thread(relay::saveQuietly));
 		relay.start();
 	}
@@ -136,6 +143,9 @@ public final class Relay extends WebSocketServer {
 	@Override
 	public void onStart() {
 		System.out.println("SMPhone relay listening on port " + getPort() + (dev ? " (DEV MODE: this PC only, logins not checked)" : ""));
+		if (testFriend) {
+			TestFriend.startBuiltIn(getPort(), botSecret);
+		}
 	}
 
 	@Override
@@ -284,6 +294,12 @@ public final class Relay extends WebSocketServer {
 
 		session.authStarted = true;
 		session.claimedName = name;
+		if (in.has("bot") && botSecret.equals(string(in, "bot")) && session.socket.getRemoteSocketAddress().getAddress().isLoopbackAddress()) {
+			botUuid = UUID.nameUUIDFromBytes(("SMPhoneBot:" + name).getBytes(StandardCharsets.UTF_8)).toString();
+			finishAuth(session, botUuid, name);
+			return;
+		}
+
 		if (dev) {
 			UUID fake = UUID.nameUUIDFromBytes(("OfflinePlayer:" + name).getBytes(StandardCharsets.UTF_8));
 			finishAuth(session, fake.toString(), name);
@@ -383,7 +399,7 @@ public final class Relay extends WebSocketServer {
 
 		for (String uuid : me.claims) {
 			Store.User other = store.get(uuid);
-			if (other != null && !me.friends.contains(uuid) && (other.claims.contains(me.uuid) || other.friends.contains(me.uuid))) {
+			if (other != null && !me.friends.contains(uuid) && (other.claims.contains(me.uuid) || other.friends.contains(me.uuid) || uuid.equals(botUuid))) {
 				me.friends.add(uuid);
 				other.friends.add(me.uuid);
 				me.requests.remove(uuid);

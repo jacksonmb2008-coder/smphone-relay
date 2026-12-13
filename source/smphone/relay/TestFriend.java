@@ -28,14 +28,21 @@ import org.java_websocket.handshake.ServerHandshake;
 public final class TestFriend extends WebSocketClient {
 	private static final Gson GSON = new Gson();
 	private final String name;
+	/** Set when the bot runs inside the online relay, which lets it in with this instead of a Minecraft account. */
+	private final String secret;
 	private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
 	private volatile boolean inCall;
 	private volatile boolean video;
 	private int frame;
 
 	public TestFriend(URI relay, String name) {
+		this(relay, name, null);
+	}
+
+	public TestFriend(URI relay, String name, String secret) {
 		super(relay);
 		this.name = name;
+		this.secret = secret;
 		timer.scheduleWithFixedDelay(this::sendPicture, 0, 100, TimeUnit.MILLISECONDS);
 	}
 
@@ -48,6 +55,11 @@ public final class TestFriend extends WebSocketClient {
 			System.err.println("Could not reach the relay at " + relay + ". Start it first.");
 			System.exit(1);
 		}
+	}
+
+	/** Starts the bot inside the relay, so players can try every feature with no friends online. */
+	static void startBuiltIn(int port, String secret) {
+		new TestFriend(URI.create("ws://127.0.0.1:" + port), "TestFriend", secret).connect();
 	}
 
 	private void say(String type, String... pairs) {
@@ -69,6 +81,11 @@ public final class TestFriend extends WebSocketClient {
 		JsonObject in = JsonParser.parseString(message).getAsJsonObject();
 		switch (in.get("t").getAsString()) {
 			case "challenge" -> {
+				if (secret != null) {
+					say("auth", "name", name, "bot", secret);
+					return;
+				}
+
 				if (!in.get("dev").getAsBoolean()) {
 					System.err.println("The test friend only works with a relay started with --dev");
 					System.exit(1);
@@ -160,6 +177,18 @@ public final class TestFriend extends WebSocketClient {
 
 	@Override
 	public void onClose(int code, String reason, boolean remote) {
+		if (secret != null) {
+			// Inside the online relay: come back after a moment.
+			timer.schedule(() -> {
+				try {
+					reconnectBlocking();
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}, 5, TimeUnit.SECONDS);
+			return;
+		}
+
 		System.out.println("Disconnected" + (reason == null || reason.isBlank() ? "" : ": " + reason));
 		System.exit(0);
 	}
