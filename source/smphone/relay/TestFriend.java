@@ -84,6 +84,81 @@ public final class TestFriend extends WebSocketClient {
 	}
 
 	/** Plays its move in a chess game a friend sent (not very well: it only looks two moves ahead). */
+	/** Tic-tac-toe: wins if it can, blocks you if it must, else takes the middle or a random square. */
+	private void playTtt(String from, String body) {
+		String[] parts = body.split("\\|", -1);
+		if (parts.length != 4 || !parts[3].matches("[XO.]{9}")) {
+			return;
+		}
+
+		char[] board = parts[3].toCharArray();
+		char me = parts[2].equals(myUuid) ? 'X' : 'O';
+		char them = me == 'X' ? 'O' : 'X';
+		long xs = parts[3].chars().filter(c -> c == 'X').count();
+		long os = parts[3].chars().filter(c -> c == 'O').count();
+		char toMove = xs == os ? 'X' : 'O';
+		if (toMove != me || tttOver(board)) {
+			return;
+		}
+
+		int move = tttFinish(board, me);
+		if (move < 0) {
+			move = tttFinish(board, them);
+		}
+
+		if (move < 0 && board[4] == '.') {
+			move = 4;
+		}
+
+		if (move < 0) {
+			java.util.List<Integer> free = new java.util.ArrayList<>();
+			for (int i = 0; i < 9; i++) {
+				if (board[i] == '.') {
+					free.add(i);
+				}
+			}
+
+			move = free.get(new java.util.Random().nextInt(free.size()));
+		}
+
+		board[move] = me;
+		String next = parts[0] + "|" + parts[1] + "|" + parts[2] + "|" + new String(board);
+		timer.schedule(() -> say("msg", "to", from, "id", UUID.randomUUID().toString(), "kind", "game", "body", next), 1, TimeUnit.SECONDS);
+	}
+
+	private static final int[][] TTT_LINES = {{0, 1, 2}, {3, 4, 5}, {6, 7, 8}, {0, 3, 6}, {1, 4, 7}, {2, 5, 8}, {0, 4, 8}, {2, 4, 6}};
+
+	/** The square that completes a line for {@code mark}, or -1. */
+	private static int tttFinish(char[] board, char mark) {
+		for (int[] line : TTT_LINES) {
+			int mine = 0;
+			int empty = -1;
+			for (int i : line) {
+				if (board[i] == mark) {
+					mine++;
+				} else if (board[i] == '.') {
+					empty = i;
+				}
+			}
+
+			if (mine == 2 && empty >= 0) {
+				return empty;
+			}
+		}
+
+		return -1;
+	}
+
+	private static boolean tttOver(char[] board) {
+		for (int[] line : TTT_LINES) {
+			if (board[line[0]] != '.' && board[line[0]] == board[line[1]] && board[line[1]] == board[line[2]]) {
+				return true;
+			}
+		}
+
+		return new String(board).indexOf('.') < 0;
+	}
+
 	private void playChess(String from, String body) {
 		ChessMatch match = ChessMatch.parse(body);
 		if (match == null) {
@@ -151,7 +226,7 @@ public final class TestFriend extends WebSocketClient {
 		String group = in.get("group").getAsString();
 		String fromName = in.get("name").getAsString();
 		String body = in.get("body").getAsString().trim().toLowerCase(java.util.Locale.ROOT);
-		if (in.get("from").getAsString().equals(myUuid) || fromName.startsWith("Test") || in.has("event") && in.get("event").getAsBoolean()) {
+		if (in.get("from").getAsString().equals(myUuid) || fromName.startsWith("Test") || in.has("event") && in.get("event").getAsBoolean() || in.get("kind").getAsString().equals("react")) {
 			return;
 		}
 
@@ -193,6 +268,11 @@ public final class TestFriend extends WebSocketClient {
 
 	/** A snap of a little sunset, like a phone sends one. */
 	private void sendSnap(String to) {
+		sendSunset(to, false);
+	}
+
+	/** A sunset picture, as a Poof snap or as a Glimpse post. */
+	private void sendSunset(String to, boolean post) {
 		try {
 			int w = 540;
 			int h = 960;
@@ -216,6 +296,11 @@ public final class TestFriend extends WebSocketClient {
 			ByteArrayOutputStream out = new ByteArrayOutputStream();
 			ImageIO.write(image, "jpg", out);
 			String data = java.util.Base64.getEncoder().encodeToString(out.toByteArray());
+			if (post) {
+				say("msg", "to", to, "id", UUID.randomUUID().toString(), "kind", "post", "body", "post1|" + UUID.randomUUID() + "|" + data + "|Sunset at my base");
+				return;
+			}
+
 			say("msg", "to", to, "id", UUID.randomUUID().toString(), "kind", "snap", "body", "poof1|5|" + data + "|Sunset from " + name + "!");
 		} catch (Exception e) {
 			System.err.println("Could not send a snap: " + e);
@@ -302,12 +387,48 @@ public final class TestFriend extends WebSocketClient {
 					return;
 				}
 
+				if (in.get("kind").getAsString().equals("post")) {
+					// A Glimpse post: a like, then a comment.
+					String[] parts = in.get("body").getAsString().split("\\|", 3);
+					if (parts.length >= 2) {
+						timer.schedule(() -> say("msg", "to", from, "id", UUID.randomUUID().toString(), "kind", "postnote", "body", "like|" + parts[1]), 1, TimeUnit.SECONDS);
+						timer.schedule(() -> say("msg", "to", from, "id", UUID.randomUUID().toString(), "kind", "postnote", "body", "comment|" + parts[1] + "|Love this one!"), 2, TimeUnit.SECONDS);
+					}
+
+					return;
+				}
+
+				if (in.get("kind").getAsString().equals("postnote")) {
+					return;
+				}
+
+				if (in.get("body").getAsString().trim().equalsIgnoreCase("post something")) {
+					sendSunset(from, true);
+					return;
+				}
+
+				if (in.get("kind").getAsString().equals("react")) {
+					// Says which emoji you reacted with, so you can see it arrived.
+					String[] parts = in.get("body").getAsString().split("\\|", 2);
+					text(from, parts.length < 2 || parts[1].isEmpty() ? "You took your reaction back" : "You reacted " + parts[1]);
+					return;
+				}
+
+				if (in.get("kind").getAsString().equals("text") && in.get("body").getAsString().toLowerCase(java.util.Locale.ROOT).contains("react")) {
+					// "React to this": a heart on your message.
+					String id = in.get("id").getAsString();
+					timer.schedule(() -> say("msg", "to", from, "id", UUID.randomUUID().toString(), "kind", "react", "body", id + "|\u2764"), 1, TimeUnit.SECONDS);
+					return;
+				}
+
 				if (in.get("body").getAsString().trim().equalsIgnoreCase("send me a snap")) {
 					sendSnap(from);
 					return;
 				}
 
-				if (in.get("kind").getAsString().equals("game")) {
+				if (in.get("kind").getAsString().equals("game") && in.get("body").getAsString().startsWith("ttt1|")) {
+					playTtt(from, in.get("body").getAsString());
+				} else if (in.get("kind").getAsString().equals("game")) {
 					playChess(from, in.get("body").getAsString());
 				} else 				if (in.get("kind").getAsString().equals("photo")) {
 					text(from, "Nice photo!");
